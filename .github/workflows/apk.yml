@@ -1,0 +1,178 @@
+
+name: Build World of Souls APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Configurar Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Descomprimir proyecto
+        shell: bash
+        run: |
+          ZIP=$(find . -maxdepth 1 -type f -iname "*.zip" | head -1)
+
+          if [ -z "$ZIP" ]; then
+            echo "::error::No se encontró el ZIP."
+            exit 1
+          fi
+
+          mkdir -p extracted
+          unzip -q "$ZIP" -d extracted
+
+          echo "Contenido del ZIP:"
+          find extracted -maxdepth 4 -type f | head -200
+
+      - name: Localizar juego
+        id: project
+        shell: bash
+        run: |
+          DIR=""
+
+          while IFS= read -r -d '' file; do
+            CANDIDATE="$(dirname "$file")"
+
+            if [ -f "$CANDIDATE/package.json" ] && \
+               [ -f "$CANDIDATE/js/main.js" ] && \
+               [ -f "$CANDIDATE/data/world-map.js" ]; then
+              DIR="$CANDIDATE"
+              break
+            fi
+          done < <(find extracted -name index.html -print0)
+
+          if [ -z "$DIR" ]; then
+            echo "::error::No se encontró la estructura completa del juego."
+            exit 1
+          fi
+
+          echo "Proyecto encontrado: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar dependencias
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          npm install --no-audit --no-fund
+
+          npm install \
+            three@0.128.0 \
+            pako@2.1.0 \
+            @capacitor/core@7 \
+            @capacitor/cli@7 \
+            @capacitor/android@7 \
+            --no-save --no-audit --no-fund
+
+      - name: Preparar archivos web
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          rm -rf www
+          mkdir -p www
+
+          cp index.html www/
+
+          for DIR in css js data scripts vendor; do
+            if [ -d "$DIR" ]; then
+              cp -a "$DIR" www/
+            fi
+          done
+
+          mkdir -p www/vendor
+
+          cp node_modules/three/build/three.min.js \
+            www/vendor/three.min.js
+
+          cp node_modules/pako/dist/pako.min.js \
+            www/vendor/pako.min.js
+
+          test -s www/index.html
+          test -s www/js/main.js
+          test -s www/data/world-map.js
+
+          echo "Archivos preparados:"
+          find www -type f | sort
+
+      - name: Configurar Capacitor
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          if [ ! -f capacitor.config.json ] && \
+             [ ! -f capacitor.config.ts ]; then
+            npx cap init "Mundo 4399KM" \
+              com.nexusnk.mundo \
+              --web-dir www
+          fi
+
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+
+          npx cap sync android
+
+      - name: Verificar archivos Android
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          ASSETS="android/app/src/main/assets/public"
+
+          for FILE in \
+            index.html \
+            js/main.js \
+            data/world-map.js \
+            vendor/three.min.js \
+            vendor/pako.min.js
+          do
+            test -s "$ASSETS/$FILE" || {
+              echo "::error::Falta $FILE en Android"
+              exit 1
+            }
+          done
+
+          echo "Archivos Android verificados."
+
+      - name: Compilar APK
+        working-directory: ${{ steps.project.outputs.dir }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Verificar APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+
+          test -s "$APK"
+          unzip -l "$APK" > apk-list.txt
+
+          grep -Fq "assets/public/js/main.js" apk-list.txt
+          grep -Fq "assets/public/data/world-map.js" apk-list.txt
+          grep -Fq "assets/public/index.html" apk-list.txt
+
+          echo "APK verificada correctamente."
+
+      - name: Publicar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: World-of-Souls-APK
+          path: ${{ steps.project.outputs.dir }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
